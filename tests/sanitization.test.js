@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { safeString, requireFinite } from '../src/connection.js';
-import { setSymbol, setTimeframe, setType, manageIndicator, setVisibleRange } from '../src/core/chart.js';
+import { setSymbol, setTimeframe, setType, manageIndicator, setVisibleRange, getVisibleRange, scrollToDate, symbolInfo } from '../src/core/chart.js';
 import { drawShape, listDrawings, getProperties, removeOne, clearAll } from '../src/core/drawing.js';
 
 // ── Mock helpers ─────────────────────────────────────────────────────────
@@ -223,6 +223,49 @@ describe('chart.js — sanitized evaluate calls', () => {
     assert.ok(call, 'zoomToBarsRange called');
     assert.ok(call.includes('1700000000'), 'from value in call');
     assert.ok(call.includes('1700100000'), 'to value in call');
+  });
+});
+
+// ── chart.js — evaluate resolution via DI (regression: evaluate scope) ──
+// f23eb1b wired DI into setSymbol/setTimeframe/setType/manageIndicator/
+// setVisibleRange but missed getVisibleRange/scrollToDate/symbolInfo, which
+// called bare evaluate() (imported as _evaluate) → "ReferenceError: evaluate
+// is not defined" at runtime. Same class as the drawing.js fix (d510e1d).
+
+describe('chart.js — evaluate resolution (DI scope regression)', () => {
+  // evaluate that returns an object so result-destructuring functions
+  // (getVisibleRange / symbolInfo) reach their return path once resolved.
+  function mockEvalObj() {
+    const calls = [];
+    const fn = async (expr) => { calls.push(expr); return {}; };
+    fn.calls = calls;
+    return fn;
+  }
+
+  it('getVisibleRange resolves evaluate via injected deps', async () => {
+    const evaluate = mockEvalObj();
+    const r = await getVisibleRange({ _deps: { evaluate } });
+    assert.equal(r.success, true);
+    const call = evaluate.calls.find(c => c.includes('getVisibleBarsRange'));
+    assert.ok(call, 'getVisibleBarsRange evaluate call made via resolved deps');
+  });
+
+  it('scrollToDate resolves evaluate via injected deps', async () => {
+    const evaluate = mockEvalObj();
+    const r = await scrollToDate({ date: '2024-01-15', _deps: { evaluate } });
+    assert.equal(r.success, true);
+    const resCall = evaluate.calls.find(c => c.includes('resolution()'));
+    assert.ok(resCall, 'resolution() read via resolved deps (first bare evaluate)');
+    const zoomCall = evaluate.calls.find(c => c.includes('zoomToBarsRange'));
+    assert.ok(zoomCall, 'zoomToBarsRange via resolved deps (second bare evaluate)');
+  });
+
+  it('symbolInfo resolves evaluate via injected deps', async () => {
+    const evaluate = mockEvalObj();
+    const r = await symbolInfo({ _deps: { evaluate } });
+    assert.equal(r.success, true);
+    const call = evaluate.calls.find(c => c.includes('symbolExt'));
+    assert.ok(call, 'symbolExt evaluate call made via resolved deps');
   });
 });
 
