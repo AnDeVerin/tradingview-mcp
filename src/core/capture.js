@@ -35,7 +35,20 @@ export async function captureScreenshot({ region, filename, method } = {}) {
   if (region === 'chart') {
     const bounds = await evaluate(`
       (function() {
-        var el = document.querySelector('[data-name="pane-canvas"]')
+        // Scope the canvas lookup to the ACTIVE chart's container so multi-chart
+        // layouts capture the focused pane, not always the first DOM match
+        // (pane 0). Every other MCP tool routes through _activeChartWidgetWV;
+        // mirror that here. Falls back to the old global lookup if the API path
+        // is unavailable (single chart, or a TV build that moved the path).
+        var scope = null;
+        try {
+          var wv = window.TradingViewApi._activeChartWidgetWV.value();
+          if (wv && wv._chartWidget && wv._chartWidget._mainDiv) scope = wv._chartWidget._mainDiv;
+        } catch (e) {}
+        var root = scope || document;
+        var el = root.querySelector('[data-name="pane-canvas"]')
+          || root.querySelector('[class*="chart-container"]')
+          || document.querySelector('[data-name="pane-canvas"]')
           || document.querySelector('[class*="chart-container"]')
           || document.querySelector('canvas');
         if (!el) return null;
