@@ -3,7 +3,7 @@
  */
 import { getClient, getTargetInfo, evaluate } from '../connection.js';
 import { existsSync } from 'fs';
-import { execSync, spawn } from 'child_process';
+import { execSync, execFileSync, spawn } from 'child_process';
 
 export async function healthCheck() {
   await getClient();
@@ -160,10 +160,19 @@ export async function uiState() {
 }
 
 export async function launch({ port, kill_existing, _deps } = {}) {
-  const deps = { spawn, execSync, existsSync, platform: process.platform, env: process.env, httpGet: null, ..._deps };
-  const cdpPort = port || 9222;
+  const deps = { spawn, execSync, execFileSync, existsSync, platform: process.platform, env: process.env, httpGet: null, ..._deps };
+  // The port ends up in process arguments and URLs: accept only a plain decimal TCP port.
+  const rawPort = port || 9222;
+  const cdpPort = typeof rawPort === 'number' ? rawPort : (/^\d{1,5}$/.test(String(rawPort)) ? Number(rawPort) : NaN);
+  if (!Number.isInteger(cdpPort) || cdpPort < 1 || cdpPort > 65535) {
+    throw new Error(`Invalid CDP port: ${JSON.stringify(port)} (expected an integer 1-65535)`);
+  }
   const killFirst = kill_existing !== false;
   const platform = deps.platform;
+  // Fixed command strings only. macOS: exact process name — `-f TradingView` would match any process
+  // that merely has "TradingView" somewhere in its command line.
+  const killCmd = platform === 'win32' ? 'taskkill /F /IM TradingView.exe'
+    : platform === 'darwin' ? 'pkill -x TradingView' : 'pkill -f TradingView';
 
   const pathMap = {
     darwin: [
@@ -214,8 +223,7 @@ export async function launch({ port, kill_existing, _deps } = {}) {
 
   if (killFirst) {
     try {
-      if (platform === 'win32') deps.execSync('taskkill /F /IM TradingView.exe', { timeout: 5000 });
-      else deps.execSync('pkill -f TradingView', { timeout: 5000 });
+      deps.execSync(killCmd, { timeout: 5000 });
       await new Promise(r => setTimeout(r, 1500));
     } catch { /* may not be running */ }
   }
@@ -247,15 +255,20 @@ export async function launch({ port, kill_existing, _deps } = {}) {
     if (platform === 'darwin') {
       // Kill any running instance first — `open -a` only works if no existing
       // instance is running, otherwise macOS just activates the old (non-CDP) window.
-      try { deps.execSync('pkill -f TradingView', { timeout: 5000 }); } catch { /* may not be running */ }
-      await new Promise(r => setTimeout(r, 2000));
+      // Only when the caller allowed it: kill_existing:false holds in the fallback too.
+      if (killFirst) {
+        try { deps.execSync(killCmd, { timeout: 5000 }); } catch { /* may not be running */ }
+        await new Promise(r => setTimeout(r, 2000));
+      }
 
       // Derive the .app bundle path from the binary path for `open -a`.
       const appMatch = tvPath.match(/^(.+\.app)\//);
       if (appMatch) {
         const appBundle = appMatch[1];
         try {
-          deps.execSync(`open -a "${appBundle}" --args --remote-debugging-port=${cdpPort}`, { timeout: 5000 });
+          // No shell: the bundle path comes from the filesystem (pathMap / which / mdfind) and is passed
+          // as a single argument, so quotes or $(...) in a directory name cannot become a command.
+          deps.execFileSync('open', ['-a', appBundle, '--args', `--remote-debugging-port=${cdpPort}`], { timeout: 5000 });
         } catch { /* ignore — open may return non-zero even on success */ }
       } else {
         // No .app bundle found; try spawning without the flag as last resort.
@@ -304,7 +317,8 @@ export async function launch({ port, kill_existing, _deps } = {}) {
       success: false, platform, binary: tvPath, cdp_port: cdpPort, cdp_ready: false,
       error: `TradingView launched but CDP not available on port ${cdpPort}. ` +
         'This is likely TradingView v2.14.0+ (Electron 38 / Node 22) which rejects --remote-debugging-port as a CLI flag. ' +
-        'Workaround: pkill -f TradingView; sleep 2; open -a TradingView --args --remote-debugging-port=' + cdpPort,
+        (killFirst ? '' : 'A running TradingView instance was left open (kill_existing: false), and `open -a` only activates it: close it or call again with kill_existing: true. ') +
+        'Workaround: pkill -x TradingView; sleep 2; open -a TradingView --args --remote-debugging-port=' + cdpPort,
     };
   }
 

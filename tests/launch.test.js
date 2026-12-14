@@ -47,6 +47,7 @@ function fakeChild(behavior = 'survive') {
 function mockDeps(overrides = {}) {
   const spawnCalls = [];
   const execSyncCalls = [];
+  const execFileCalls = [];
 
   const defaults = {
     platform: 'darwin',
@@ -54,6 +55,10 @@ function mockDeps(overrides = {}) {
     existsSync: () => true,
     execSync: (cmd, opts) => {
       execSyncCalls.push({ cmd, opts });
+      return Buffer.from('');
+    },
+    execFileSync: (file, args, opts) => {
+      execFileCalls.push({ file, args, opts });
       return Buffer.from('');
     },
     spawn: (bin, args, opts) => {
@@ -66,6 +71,7 @@ function mockDeps(overrides = {}) {
   const deps = { ...defaults, ...overrides };
   deps._spawnCalls = spawnCalls;
   deps._execSyncCalls = execSyncCalls;
+  deps._execFileCalls = execFileCalls;
   return deps;
 }
 
@@ -171,6 +177,8 @@ describe('launch() — kill existing', () => {
     await launch({ port: 9222, _deps: deps });
     const pkillCall = deps._execSyncCalls.find(c => c.cmd.includes('pkill'));
     assert.ok(pkillCall, 'pkill was called');
+    // exact process name: -f would match any process with "TradingView" anywhere in its command line
+    assert.equal(pkillCall.cmd, 'pkill -x TradingView');
   });
 
   it('calls taskkill on win32', async () => {
@@ -245,26 +253,72 @@ describe('launch() — spawn fails, macOS fallback', () => {
       httpGet: mockHttpGet(1, { Browser: 'Electron/38', 'User-Agent': 'TV-new' }),
     });
 
-    const result = await launch({ port: 9222, kill_existing: false, _deps: deps });
+    const order = [];
+    const exec = deps.execSync, execFile = deps.execFileSync;
+    deps.execSync = (cmd, opts) => { order.push(cmd); return exec(cmd, opts); };
+    deps.execFileSync = (file, args, opts) => { order.push(file); return execFile(file, args, opts); };
 
-    // Should have re-killed before open -a (critical: open -a only works on fresh launch)
-    const pkillCall = deps._execSyncCalls.find(c => c.cmd.includes('pkill'));
-    assert.ok(pkillCall, 'pkill called in fallback path to ensure clean launch');
+    const result = await launch({ port: 9222, _deps: deps });
 
-    // Should have called execSync with open -a
-    const openCall = deps._execSyncCalls.find(c => c.cmd.includes('open -a'));
-    assert.ok(openCall, 'open -a was called as fallback');
-    assert.ok(openCall.cmd.includes('/Applications/TradingView.app'), 'uses .app bundle path');
-    assert.ok(openCall.cmd.includes('--remote-debugging-port=9222'), 'passes CDP port');
-
-    // pkill should come BEFORE open -a
-    const pkillIdx = deps._execSyncCalls.findIndex(c => c.cmd.includes('pkill'));
-    const openIdx = deps._execSyncCalls.findIndex(c => c.cmd.includes('open -a'));
-    assert.ok(pkillIdx < openIdx, 'pkill runs before open -a');
+    // Re-kill before open (open -a only works on a fresh launch), then open WITHOUT a shell:
+    // the bundle path and the port are separate arguments, never a command string.
+    assert.equal(deps._execFileCalls.length, 1);
+    assert.equal(deps._execFileCalls[0].file, 'open');
+    assert.deepEqual(deps._execFileCalls[0].args,
+      ['-a', '/Applications/TradingView.app', '--args', '--remote-debugging-port=9222']);
+    assert.equal(deps._execSyncCalls.find(c => c.cmd.includes('open')), undefined, 'no shell string with open');
+    assert.deepEqual(order.filter(x => x.includes('pkill') || x === 'open'),
+      ['pkill -x TradingView', 'pkill -x TradingView', 'open'], 'pkill runs before open');
 
     assert.equal(result.success, true);
     assert.equal(result.fallback_used, true);
     assert.equal(result.browser, 'Electron/38');
+  });
+
+  it('never kills in the fallback when kill_existing is false', async () => {
+    const deps = mockDeps({
+      platform: 'darwin',
+      existsSync: (p) => p === TV_BIN,
+      spawn: (bin, args, opts) => {
+        deps._spawnCalls.push({ bin, args, opts });
+        return fakeChild('fail');
+      },
+      httpGet: mockHttpGet(0),
+    });
+
+    const result = await launch({ port: 9222, kill_existing: false, _deps: deps });
+
+    assert.equal(deps._execSyncCalls.find(c => c.cmd.includes('pkill') || c.cmd.includes('taskkill')), undefined,
+      'kill_existing:false holds in the fallback path too');
+    assert.equal(deps._execFileCalls.length, 1, 'open is still tried');
+    assert.equal(result.success, false);
+    assert.ok(result.error.includes('kill_existing'), 'error says a running instance was left open');
+  });
+
+  it('passes a hostile bundle path to open as one argument, not through a shell', async () => {
+    const bundle = '/Users/testuser/Down"loads/$(touch pwned)/`id`; rm -rf x/TradingView.app';
+    const bin = `${bundle}/Contents/MacOS/TradingView`;
+    const deps = mockDeps({
+      platform: 'darwin',
+      existsSync: (p) => p === bin,
+      execSync: (cmd) => {
+        deps._execSyncCalls.push({ cmd });
+        if (cmd.includes('mdfind')) return Buffer.from(bundle + '\n');
+        if (cmd.includes('pkill')) return Buffer.from('');
+        throw new Error('not found');
+      },
+      spawn: (b, args, opts) => {
+        deps._spawnCalls.push({ bin: b, args, opts });
+        return fakeChild('fail');
+      },
+      httpGet: mockHttpGet(1),
+    });
+
+    await launch({ port: 9222, _deps: deps });
+
+    assert.deepEqual(deps._execFileCalls[0].args, ['-a', bundle, '--args', '--remote-debugging-port=9222']);
+    assert.equal(deps._execSyncCalls.find(c => c.cmd.includes('Down')), undefined,
+      'the discovered path never reaches a shell command');
   });
 
   it('falls back to bare spawn when no .app bundle in path', async () => {
@@ -304,9 +358,10 @@ describe('launch() — spawn fails, macOS fallback', () => {
       httpGet: mockHttpGet(0), // never responds
     });
 
-    const result = await launch({ port: 9222, kill_existing: false, _deps: deps });
+    const result = await launch({ port: 9222, _deps: deps });
     assert.equal(result.success, false);
-    assert.ok(result.error.includes('pkill -f TradingView'), 'error includes manual workaround');
+    assert.ok(!result.error.includes('kill_existing'), 'no kill_existing note when instances were closed');
+    assert.ok(result.error.includes('pkill -x TradingView'), 'error includes manual workaround');
     assert.ok(result.error.includes('open -a TradingView'), 'error includes open -a hint');
     assert.equal(result.cdp_ready, false);
   });
@@ -371,12 +426,11 @@ describe('launch() — spawn error event', () => {
       httpGet: mockHttpGet(0),
     });
 
-    const result = await launch({ port: 9222, kill_existing: false, _deps: deps });
-    // Should have triggered fallback: pkill then open -a
+    const result = await launch({ port: 9222, _deps: deps });
+    // Should have triggered fallback: pkill then open
     const pkillCall = deps._execSyncCalls.find(c => c.cmd && c.cmd.includes('pkill'));
     assert.ok(pkillCall, 'pkill called in fallback after spawn error');
-    const openCall = deps._execSyncCalls.find(c => c.cmd && c.cmd.includes('open -a'));
-    assert.ok(openCall, 'macOS open fallback was triggered after spawn error');
+    assert.equal(deps._execFileCalls[0]?.file, 'open', 'macOS open fallback was triggered after spawn error');
   });
 });
 
@@ -399,6 +453,23 @@ describe('launch() — CDP polling', () => {
     const result = await launch({ port: 8888, kill_existing: false, _deps: deps });
     assert.equal(result.cdp_port, 8888);
     assert.equal(result.cdp_url, 'http://localhost:8888');
+  });
+});
+
+describe('launch() — port validation', () => {
+  for (const bad of ['9222; touch pwned', '$(id)', 70000, -1, 1.5, '0x50']) {
+    it(`rejects port ${JSON.stringify(bad)} before running anything`, async () => {
+      const deps = mockDeps({ existsSync: (p) => p === TV_BIN, httpGet: mockHttpGet(1) });
+      await assert.rejects(() => launch({ port: bad, _deps: deps }), /Invalid CDP port/);
+      assert.equal(deps._spawnCalls.length + deps._execSyncCalls.length + deps._execFileCalls.length, 0);
+    });
+  }
+
+  it('accepts a numeric string port', async () => {
+    const deps = mockDeps({ existsSync: (p) => p === TV_BIN, httpGet: mockHttpGet(1) });
+    const result = await launch({ port: '9333', _deps: deps });
+    assert.equal(result.cdp_port, 9333);
+    assert.deepEqual(deps._spawnCalls[0].args, ['--remote-debugging-port=9333']);
   });
 });
 
